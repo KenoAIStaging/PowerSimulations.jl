@@ -10,6 +10,25 @@ mutable struct PowerFlowEvaluationData{T <: PFS.PowerFlowContainer}
     """
     input_key_map::Dict{Symbol, <:Dict{<:OptimizationContainerKey, <:Any}}
     is_solved::Bool
+    """
+    The evaluator used to construct `power_flow_data`. Stored so the power flow container
+    can be rebuilt from a filtered system when investment decisions are present.
+    Set to `nothing` if the struct was constructed without an evaluator.
+    """
+    evaluator::Union{Nothing, PFS.PowerFlowEvaluationModel}
+    """
+    Keys for branch investment variables (e.g. `BranchInvestmentVariable`). When non-empty,
+    `solve_power_flow!` rebuilds the network topology before running the power flow, excluding
+    candidate branches whose investment variable value is zero.
+    Populated via `register_investment_keys_for_power_flow!`.
+    """
+    branch_investment_keys::Vector{OptimizationContainerKey}
+    """
+    Keys for generator investment variables (e.g. `GenerationInvestmentVariable`). When
+    non-empty, candidate generators with investment variable zero are excluded from the power
+    flow. Populated via `register_investment_keys_for_power_flow!`.
+    """
+    gen_investment_keys::Vector{OptimizationContainerKey}
 end
 
 check_network_reduction(::PFS.SystemPowerFlowContainer) = nothing
@@ -33,8 +52,33 @@ function PowerFlowEvaluationData(power_flow_data::T) where {T <: PFS.PowerFlowCo
         power_flow_data,
         Dict{Symbol, Dict{OptimizationContainerKey, <:Any}}(),
         false,
+        nothing,
+        OptimizationContainerKey[],
+        OptimizationContainerKey[],
+    )
+end
+
+"""
+    PowerFlowEvaluationData(power_flow_data, evaluator)
+
+Construct a `PowerFlowEvaluationData` and store `evaluator` so the power flow container can
+be rebuilt from a filtered system when investment decisions are registered.
+"""
+function PowerFlowEvaluationData(
+    power_flow_data::T,
+    evaluator::PFS.PowerFlowEvaluationModel,
+) where {T <: PFS.PowerFlowContainer}
+    check_network_reduction(power_flow_data)
+    return PowerFlowEvaluationData{T}(
+        power_flow_data,
+        Dict{Symbol, Dict{OptimizationContainerKey, <:Any}}(),
+        false,
+        evaluator,
+        OptimizationContainerKey[],
+        OptimizationContainerKey[],
     )
 end
 
 get_power_flow_data(ped::PowerFlowEvaluationData) = ped.power_flow_data
 get_input_key_map(ped::PowerFlowEvaluationData) = ped.input_key_map
+get_evaluator(ped::PowerFlowEvaluationData) = ped.evaluator

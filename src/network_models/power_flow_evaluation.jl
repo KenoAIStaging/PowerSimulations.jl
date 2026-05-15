@@ -217,6 +217,11 @@ function _add_category_to_map!(
                         axes(val)[1]
                     end
                 for comp_name in comp_names
+                    # Skip components that are not in the current system component map.
+                    # This happens during investment-aware rebuilds when a candidate
+                    # component has been marked unavailable (z_k = 0) but still has an
+                    # optimization variable allocated in the container.
+                    haskey(temp_component_map[comp_type], comp_name) || continue
                     name_bus_ix_map[comp_name] =
                         temp_component_map[comp_type][comp_name]
                 end
@@ -365,7 +370,7 @@ function add_power_flow_data!(
         evaluator = _with_time_steps(evaluator, n_time_steps)
         @info "Building PowerFlow evaluator using $(evaluator)"
         pf_data = PFS.make_power_flow_container(evaluator, sys)
-        pf_e_data = PowerFlowEvaluationData(pf_data)
+        pf_e_data = PowerFlowEvaluationData(pf_data, evaluator)
         my_branch_aux_vars = branch_aux_vars(pf_data)
         my_bus_aux_vars = bus_aux_vars(pf_data)
 
@@ -904,21 +909,91 @@ function latest_solved_power_flow_evaluation_data(container::OptimizationContain
     return datas[findlast(x -> x.is_solved, datas)]
 end
 
+"""Returns `true` if any investment variable keys have been registered on this evaluator."""
+_has_investment_keys(pf_e_data::PowerFlowEvaluationData) =
+    !isempty(pf_e_data.branch_investment_keys) || !isempty(pf_e_data.gen_investment_keys)
+
+"""
+    _apply_investment_filter!(sys, container, pf_e_data) -> restore!
+
+Mark as unavailable every candidate component (branch or generator) whose investment
+variable value is strictly less than 0.5 after optimization. Returns a zero-argument
+`restore!` closure that re-enables all toggled components, suitable for use in a
+`try/finally` block.
+"""
+function _apply_investment_filter!(
+    sys::PSY.System,
+    container::OptimizationContainer,
+    pf_e_data::PowerFlowEvaluationData,
+)
+    toggled = PSY.Component[]
+    for key in
+        Iterators.flatten((pf_e_data.branch_investment_keys, pf_e_data.gen_investment_keys))
+        inv_var = lookup_value(container, key)
+        comp_type = get_component_type(key)
+        for name in axes(inv_var, 1)
+            if jump_value(inv_var[name]) < 0.5
+                comp = PSY.get_component(comp_type, sys, name)
+                if !isnothing(comp) && PSY.get_available(comp)
+                    PSY.set_available!(comp, false)
+                    push!(toggled, comp)
+                end
+            end
+        end
+    end
+    return () -> foreach(c -> PSY.set_available!(c, true), toggled)
+end
+
+"""
+    _rebuild_pf_for_investment!(pf_e_data, container, sys) -> restore!
+
+Apply the investment filter to `sys`, rebuild the power flow container stored in
+`pf_e_data` from the filtered topology, and rebuild the input key map. Returns the
+`restore!` closure from `_apply_investment_filter!`.
+
+If no evaluator was stored (i.e. `pf_e_data.evaluator === nothing`), a warning is
+issued and the rebuild is skipped. The system is never modified in that case.
+"""
+function _rebuild_pf_for_investment!(
+    pf_e_data::PowerFlowEvaluationData,
+    container::OptimizationContainer,
+    sys::PSY.System,
+)
+    if isnothing(pf_e_data.evaluator)
+        @warn "Investment keys are registered on this PowerFlowEvaluationData but no " *
+              "evaluator was stored; skipping topology rebuild. The power flow will use " *
+              "the full system topology."
+        return () -> nothing
+    end
+    restore! = _apply_investment_filter!(sys, container, pf_e_data)
+    pf_e_data.power_flow_data = PFS.make_power_flow_container(pf_e_data.evaluator, sys)
+    _make_pf_input_map!(pf_e_data, container, sys)
+    return restore!
+end
+
 function solve_power_flow!(
     pf_e_data::PowerFlowEvaluationData,
     container::OptimizationContainer,
     sys::PSY.System)
-    pf_data = get_power_flow_data(pf_e_data)
-    if PFS.supports_multi_period(pf_data)
-        update_pf_data!(pf_e_data, container)
-        _update_headroom_participation_factors!(
-            pf_data, container, sys, get_input_key_map(pf_e_data))
-        PFS.solve_power_flow!(pf_data)
-    else
-        for t in get_time_steps(container)
-            update_pf_data!(pf_e_data, container, t)
+    restore! = nothing
+    if _has_investment_keys(pf_e_data)
+        restore! = _rebuild_pf_for_investment!(pf_e_data, container, sys)
+    end
+    try
+        pf_data = get_power_flow_data(pf_e_data)
+        if PFS.supports_multi_period(pf_data)
+            update_pf_data!(pf_e_data, container)
+            _update_headroom_participation_factors!(
+                pf_data, container, sys, get_input_key_map(pf_e_data))
             PFS.solve_power_flow!(pf_data)
+        else
+            for t in get_time_steps(container)
+                update_pf_data!(pf_e_data, container, t)
+                PFS.solve_power_flow!(pf_data)
+            end
         end
+    finally
+        isnothing(restore!) || restore!()
     end
     pf_e_data.is_solved = true
     return
@@ -1018,5 +1093,87 @@ function calculate_aux_variable_value!(container::OptimizationContainer,
     pf_data = get_power_flow_data(pf_e_data)
     (key in branch_aux_vars(pf_data) || key in bus_aux_vars(pf_data)) && return
     calculate_aux_variable_value!(container, key, system, pf_e_data)
+    return
+end
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Public API: investment-aware power flow
+# ─────────────────────────────────────────────────────────────────────────────
+
+"""
+    register_investment_keys_for_power_flow!(
+        decision_model,
+        branch_investment_type,
+        gen_investment_types = [],
+    )
+
+Register investment variable types with the power-flow-in-the-loop evaluator so that the
+post-optimization AC power flow only reflects *built* infrastructure.
+
+After `solve!(decision_model)`, candidate branches and generators whose investment variable
+equals zero are temporarily marked unavailable, the power flow container is rebuilt from
+the reduced topology, the AC power flow is solved, and then availability is restored. The
+optimization result is not affected; only the auxiliary variables (branch flows, voltages,
+loss factors, …) reflect the as-built network.
+
+# Arguments
+- `decision_model`: A built `DecisionModel` that includes at least one power flow evaluator
+  in its `NetworkModel` (`power_flow_evaluation = ACPowerFlow(…)`).
+- `branch_investment_type`: The `VariableType` subtype used for branch investment decisions
+  (e.g. `BranchInvestmentVariable`). Pass `nothing` to skip branch filtering.
+- `gen_investment_types`: Vector of `VariableType` subtypes for generator investment
+  decisions (e.g. `[GenerationInvestmentVariable]`). Defaults to empty (no gen filtering).
+
+# Usage
+```julia
+build!(model)
+add_branch_investment_variables!(model, candidate_lines, Line)
+add_candidate_generation_investment_constraints!(model, ThermalStandard)
+
+register_investment_keys_for_power_flow!(
+    model,
+    BranchInvestmentVariable,
+    [GenerationInvestmentVariable],
+)
+
+solve!(model)
+# AC power flow aux vars now reflect only built components
+branch_flows = read_aux_variable(res, "PowerFlowBranchActivePowerFromTo__Line")
+```
+"""
+function register_investment_keys_for_power_flow!(
+    decision_model::DecisionModel,
+    branch_investment_type::Union{Type{<:VariableType}, Nothing} = nothing,
+    gen_investment_types::Vector = VariableType[],
+)
+    container = get_optimization_container(decision_model)
+    pf_eval_datas = get_power_flow_evaluation_data(container)
+    if isempty(pf_eval_datas)
+        throw(
+            ArgumentError(
+                "No power flow evaluators found on this model. Build the model with " *
+                "`power_flow_evaluation` set in the `NetworkModel` before calling " *
+                "`register_investment_keys_for_power_flow!`.",
+            ),
+        )
+    end
+    for (key, _) in get_variables(container)
+        entry_type = get_entry_type(key)
+        for pf_e_data in pf_eval_datas
+            if !isnothing(branch_investment_type) &&
+               entry_type <: branch_investment_type
+                push!(pf_e_data.branch_investment_keys, key)
+            end
+            for gen_type in gen_investment_types
+                if entry_type <: gen_type
+                    push!(pf_e_data.gen_investment_keys, key)
+                end
+            end
+        end
+    end
+    n_branch = sum(length(d.branch_investment_keys) for d in pf_eval_datas)
+    n_gen = sum(length(d.gen_investment_keys) for d in pf_eval_datas)
+    @info "Registered $n_branch branch investment key(s) and $n_gen generator investment " *
+          "key(s) with $(length(pf_eval_datas)) power flow evaluator(s)."
     return
 end

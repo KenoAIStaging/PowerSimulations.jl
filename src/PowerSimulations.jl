@@ -211,6 +211,9 @@ export list_simulation_events
 export show_simulation_events
 export get_num_partitions
 
+## Investment-aware power flow
+export register_investment_keys_for_power_flow!
+
 # Variables
 export ActivePowerVariable
 export ActivePowerInVariable
