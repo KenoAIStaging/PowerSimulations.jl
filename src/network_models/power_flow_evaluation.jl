@@ -140,12 +140,17 @@ function _make_pf_input_map!(
     map_type = valtype(temp_component_map)  # Dict{String, Int} for PowerFlowData, Dict{Union{String, Int64}, String} for SystemPowerFlowContainer
     pf_e_data.input_key_map = Dict{Symbol, Dict{OptimizationContainerKey, map_type}}()
 
-    # available_keys is a vector of Pair{OptimizationContainerKey, data} containing all possibly relevant data sources to iterate over
-    available_keys = vcat(
+    # available_keys is a vector of Pair{OptimizationContainerKey, data} containing all possibly relevant data sources to iterate over.
+    # The element type is set explicitly because the keys of the three containers are
+    # distinct concrete subtypes of OptimizationContainerKey and relying on typejoin to
+    # recover the common supertype is not guaranteed.
+    available_keys = reduce(
+        vcat,
         [
             collect(pairs(f(container))) for
             f in [get_variables, get_aux_variables, get_parameters]
-        ]...,
+        ];
+        init = Pair{OptimizationContainerKey, Any}[],
     )
     # Separate map for each category
     for category in pf_input_keys(pf_data)
